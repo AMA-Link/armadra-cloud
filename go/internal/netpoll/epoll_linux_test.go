@@ -4,6 +4,7 @@ package netpoll
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -236,26 +237,43 @@ func TestWritePartsCongestionTCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	// 必须在 TCP 握手前配置收发缓冲（>= 64 KiB，避免握手后缩窗到 4 KiB 在 loopback MTU=64 KiB 下触发丢包停滞）。
+	setBufs := func(_, _ string, rc syscall.RawConn) error {
+		var setErr error
+		_ = rc.Control(func(fd uintptr) {
+			if err := unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUF, 64<<10); err != nil {
+				setErr = err
+				return
+			}
+			setErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF, 64<<10)
+		})
+		return setErr
+	}
+	lc := net.ListenConfig{Control: setBufs}
+	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ln.Close()
 	accCh := make(chan net.Conn, 1)
 	go func() { c, _ := ln.Accept(); accCh <- c }()
-	client, err := net.Dial("tcp", ln.Addr().String())
+	d := net.Dialer{Control: setBufs}
+	client, err := d.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	_ = client.(*net.TCPConn).SetReadBuffer(4096)
 	srv := <-accCh
+
+	const rounds = 512
+	const payloadSize = 4096
+	const wantAck = int64(rounds * payloadSize)
 
 	done := make(chan int64, 1)
 	var acked atomic.Int64
 	h := &funcHandler{
 		onSent: func(_ Conn, a int) {
-			if total := acked.Add(int64(a)); total == 200*4096 {
+			if total := acked.Add(int64(a)); total == wantAck {
 				done <- total
 			}
 		},
@@ -268,9 +286,9 @@ func TestWritePartsCongestionTCP(t *testing.T) {
 
 	// 反复复用同一个 hdr 与 payload 切片，立即覆盖内容。
 	hdr := make([]byte, 4)
-	payload := make([]byte, 4096)
+	payload := make([]byte, payloadSize)
 	var want bytes.Buffer
-	for i := 0; i < 200; i++ {
+	for i := 0; i < rounds; i++ {
 		hdr[0], hdr[1], hdr[2], hdr[3] = 0x82, 126, 0x10, byte(i)
 		for j := range payload {
 			payload[j] = byte(i + j)
@@ -283,6 +301,9 @@ func TestWritePartsCongestionTCP(t *testing.T) {
 		// 立即破坏借用缓冲，验证不会污染排队中的数据。
 		clear(hdr)
 		clear(payload)
+	}
+	if acked.Load() >= wantAck {
+		t.Fatalf("对端未读时应触发内核写缓冲拥塞排队，实际已全部 ack：%d", acked.Load())
 	}
 
 	got := make([]byte, want.Len())

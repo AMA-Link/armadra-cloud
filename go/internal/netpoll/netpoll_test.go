@@ -371,9 +371,6 @@ func TestWriteParts(t *testing.T) {
 	forBoth(t, func(t *testing.T, wrap bool) {
 		h := newRecorder()
 		c, client, _ := pair(t, wrap, h)
-		if tc, ok := client.(*net.TCPConn); ok {
-			_ = tc.SetReadBuffer(4096)
-		}
 		hdr := make([]byte, 4)
 		payload := make([]byte, 8192)
 		var want bytes.Buffer

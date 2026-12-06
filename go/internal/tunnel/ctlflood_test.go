@@ -19,6 +19,7 @@ func gatedRig(t *testing.T, over func(*tunnel.Config)) (*tunnel.Tunnel, *fakeTra
 	tun := tunnel.New("t1", "0123456789abcdef0123456789abcdef", "0.2.0", tr, testConfig(over), tunnel.Hooks{
 		OnClose: func(i tunnel.CloseInfo) { tr.mu.Lock(); infos = append(infos, i); tr.mu.Unlock() },
 	})
+	tr.idle = tun.WriterIdle
 	tun.Start()
 	t.Cleanup(func() {
 		tun.Close(protocol.CloseNormal, "cleanup")

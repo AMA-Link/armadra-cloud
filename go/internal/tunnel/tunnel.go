@@ -166,6 +166,7 @@ type Tunnel struct {
 	state         State
 	replaced      bool
 	started       bool
+	writing       bool
 	closeReq      bool
 	closeCode     protocol.CloseCode
 	closeReason   string
@@ -937,6 +938,7 @@ func (t *Tunnel) collect(batch []writeItem) (out []writeItem, base uint64, ctlN 
 	t.pongAt = -1
 	ctlN = len(batch)
 	if t.state == StateClosed {
+		t.writing = len(batch) > 0
 		return batch, 0, ctlN, true, false
 	}
 	base = t.sched.Drain(WriteBudget, func(s *Stream) (int, bool) {
@@ -953,6 +955,7 @@ func (t *Tunnel) collect(batch []writeItem) (out []writeItem, base uint64, ctlN 
 		}
 		return len(f) - headroom, more
 	})
+	t.writing = len(batch) > 0
 	return batch, base, ctlN, false, drained
 }
 

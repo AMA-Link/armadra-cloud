@@ -20,3 +20,21 @@ func (t *Tunnel) CtlQueued() int {
 	defer t.mu.Unlock()
 	return len(t.ctl)
 }
+
+// WriterIdle 答写协程是否已经把当前所有排队的帧交给传输层并进入空闲（只给测试看）。
+func (t *Tunnel) WriterIdle() bool {
+	select {
+	case <-t.finished:
+		return true
+	default:
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.started {
+		return true
+	}
+	if t.state == StateClosed {
+		return false
+	}
+	return !t.writing && len(t.ctl) == 0 && t.sched.Empty()
+}
