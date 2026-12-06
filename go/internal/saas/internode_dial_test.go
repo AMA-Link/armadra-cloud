@@ -31,13 +31,14 @@ func TestLinkDialFailureIsClassified(t *testing.T) {
 		t.Fatal(err)
 	}
 	refusedAddr := closed.Addr().String()
-	_ = closed.Close()
 	unauthorized := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "对端给的内容 leak-body", http.StatusUnauthorized)
 	}))
 	t.Cleanup(unauthorized.Close)
 	tlsPeer := httptest.NewTLSServer(http.NotFoundHandler())
 	t.Cleanup(tlsPeer.Close)
+	// 两个测试服务器都占好端口后才放掉这个，免得内核把它分给它们（#261）。
+	_ = closed.Close()
 	tlsAddr := strings.TrimPrefix(tlsPeer.URL, "https://")
 	unauthorizedAddr := strings.TrimPrefix(unauthorized.URL, "http://")
 
