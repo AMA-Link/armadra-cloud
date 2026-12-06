@@ -63,6 +63,9 @@ type Conn interface {
 	// 连接已关闭或正在关闭时答 false，ack 由调用方自己处理。
 	// 队列里不带信用的帧超过 MaxCtlBytes 时连接以 ErrQueueOverflow 关闭（这一帧算已接受、随队列作废）。
 	Write(b []byte, ack int) bool
+	// WriteParts 将帧头与载荷作为连续字节写出，语义同 Write；hdr 与 payload 仅在调用期间借用，
+	// 返回后调用方可立即复用或修改。直写完整时零拷贝零分配，需要排队时才拷贝进分级缓冲池。
+	WriteParts(hdr, payload []byte, ack int) bool
 	// Pause 停止读（上行没信用时用）；Resume 恢复。
 	Pause()
 	Resume()

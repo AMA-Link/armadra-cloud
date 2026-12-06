@@ -85,7 +85,7 @@ func Serve(ctx context.Context, cfg Config, version string, logOut io.Writer, re
 	if err != nil {
 		return errors.New("RELAY_REDIS_URL 不合格式")
 	}
-	redisOptions.DialTimeout = 5 * time.Second
+	redis.ApplyPoolDefaults(redisOptions)
 	client := goredis.NewClient(redisOptions)
 	defer func() { _ = client.Close() }()
 

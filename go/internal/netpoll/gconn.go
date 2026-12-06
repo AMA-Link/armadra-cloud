@@ -18,7 +18,7 @@ type gconn struct {
 	mu      sync.Mutex
 	wake    *sync.Cond // 写协程等队列
 	rwake   *sync.Cond // 读协程等恢复
-	out     [][]byte
+	out     []outItem
 	acks    []int
 	ctlQ    ctlBytes
 	paused  bool
@@ -83,9 +83,13 @@ func (c *gconn) writeLoop() {
 			c.mu.Unlock()
 			return
 		}
-		frame, ack := c.out[0], c.acks[0]
+		item := c.out[0]
+		// 在释放锁前摘走池化缓冲所有权：即便写期间 shutdown 清空队列，也不会与本次 Write 竞争归还。
+		c.out[0].pb = nil
+		ack := c.acks[0]
 		c.mu.Unlock()
-		_, err := c.nc.Write(frame)
+		_, err := c.nc.Write(item.buf)
+		item.pb.put()
 		if err != nil {
 			c.shutdown(err)
 			return
@@ -94,9 +98,12 @@ func (c *gconn) writeLoop() {
 		// 只有这个协程亲手出队的帧才由它报 ack；连接已关时 shutdown 已把它记成丢弃并报过了。
 		report := false
 		if !c.closed && len(c.out) > 0 {
-			c.ctlQ.sub(len(c.out[0]), c.acks[0])
-			c.out[0] = nil
+			c.ctlQ.sub(len(c.out[0].buf), c.acks[0])
+			c.out[0] = outItem{}
 			c.out, c.acks = c.out[1:], c.acks[1:]
+			if len(c.out) == 0 {
+				c.out, c.acks = nil, nil
+			}
 			report = true
 		}
 		c.mu.Unlock()
@@ -107,14 +114,27 @@ func (c *gconn) writeLoop() {
 }
 
 func (c *gconn) Write(b []byte, ack int) bool {
+	return c.enqueue(outItem{buf: b}, ack)
+}
+
+func (c *gconn) WriteParts(hdr, payload []byte, ack int) bool {
+	total := len(hdr) + len(payload)
+	pb, buf := getWriteBuf(total)
+	copy(buf, hdr)
+	copy(buf[len(hdr):], payload)
+	return c.enqueue(outItem{buf: buf, pb: pb}, ack)
+}
+
+func (c *gconn) enqueue(item outItem, ack int) bool {
 	c.mu.Lock()
 	if c.closed || c.closing {
 		c.mu.Unlock()
+		item.pb.put()
 		return false
 	}
-	c.out = append(c.out, b)
+	c.out = append(c.out, item)
 	c.acks = append(c.acks, ack)
-	if c.ctlQ.add(len(b), ack) {
+	if c.ctlQ.add(len(item.buf), ack) {
 		c.mu.Unlock()
 		// 对端读得太慢：整条队列（含这一帧，ack 经 OnSent 报告）作废，断开。
 		c.shutdown(ErrQueueOverflow)
@@ -166,6 +186,10 @@ func (c *gconn) shutdown(err error) {
 		dropped := 0
 		for _, a := range c.acks {
 			dropped += a
+		}
+		for i := range c.out {
+			c.out[i].pb.put()
+			c.out[i] = outItem{}
 		}
 		c.out, c.acks, c.ctlQ = nil, nil, 0
 		if c.timer != nil {

@@ -46,6 +46,13 @@ func (f *fakeConn) Write(b []byte, ack int) bool {
 	return true
 }
 
+func (f *fakeConn) WriteParts(hdr, payload []byte, ack int) bool {
+	joined := make([]byte, len(hdr)+len(payload))
+	copy(joined, hdr)
+	copy(joined[len(hdr):], payload)
+	return f.Write(joined, ack)
+}
+
 func (f *fakeConn) Pause()  { f.mu.Lock(); f.paused = true; f.pauses++; f.mu.Unlock() }
 func (f *fakeConn) Resume() { f.mu.Lock(); f.paused = false; f.resumes++; f.mu.Unlock() }
 func (f *fakeConn) Close() {
@@ -335,6 +342,37 @@ func TestPipeUpstream(t *testing.T) {
 		p.read(clientFrameBytes(opPong, true, nil))
 		if p.ec.lastSeen.Load() <= before {
 			t.Fatal("pong 应刷新活性")
+		}
+	})
+
+	t.Run("多段大图帧复用半帧缓冲并在收齐后释放", func(t *testing.T) {
+		p := newPipe(t, nil)
+		payload := bytes.Repeat([]byte("A"), 200<<10)
+		frame := clientFrameBytes(opBinary, true, payload)
+		for off := 0; off < len(frame); off += 4096 {
+			p.read(frame[off:min(off+4096, len(frame))])
+		}
+		p.cap.wait(t, func(fs []protocol.Frame) bool { return bytes.Equal(dataBytes(fs), payload) })
+		if p.ec.partial != nil {
+			t.Fatalf("整帧收齐后 partial 应释放：cap=%d", cap(p.ec.partial))
+		}
+	})
+
+	t.Run("源回 END 或连接关闭时停掉 endTimer", func(t *testing.T) {
+		p := newPipe(t, nil)
+		p.read(clientFrameBytes(opClose, true, closePayload(1000, "")))
+		p.ec.mu.Lock()
+		armed := p.ec.endTimer != nil
+		p.ec.mu.Unlock()
+		if !armed {
+			t.Fatal("客户端关闭后应挂上 endTimer")
+		}
+		p.tun.Receive(mustEnc(protocol.Frame{Type: protocol.FrameEnd, StreamID: p.s.ID()}))
+		p.ec.mu.Lock()
+		cleared := p.ec.endTimer == nil
+		p.ec.mu.Unlock()
+		if !cleared {
+			t.Fatal("源回 END 后应停掉并清掉 endTimer")
 		}
 	})
 }

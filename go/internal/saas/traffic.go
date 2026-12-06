@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -34,6 +35,8 @@ func openTraffic(ctx context.Context, url string) (*pgxpool.Pool, error) {
 		return nil, errors.New("RELAY_DATABASE_URL 不合格式")
 	}
 	config.MaxConns = 4
+	config.MaxConnIdleTime = 5 * time.Minute
+	config.MaxConnLifetime = 30 * time.Minute
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
 		return nil, errors.New("流量库连不上")

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +33,28 @@ import (
 
 // DefaultPrefix 是键与频道的缺省前缀。
 const DefaultPrefix = "relay:"
+
+// ApplyPoolDefaults 为 Redis 客户端补上有界的连接池上限与缺省超时（连接串显式设过的保留）。
+func ApplyPoolDefaults(o *goredis.Options) {
+	if o.PoolSize == 0 {
+		o.PoolSize = min(32, max(8, 4*runtime.GOMAXPROCS(0)))
+	}
+	if o.DialTimeout == 0 {
+		o.DialTimeout = 5 * time.Second
+	}
+	if o.ReadTimeout == 0 {
+		o.ReadTimeout = 5 * time.Second
+	}
+	if o.WriteTimeout == 0 {
+		o.WriteTimeout = 5 * time.Second
+	}
+	if o.PoolTimeout == 0 {
+		o.PoolTimeout = 5 * time.Second
+	}
+	if o.ConnMaxIdleTime == 0 {
+		o.ConnMaxIdleTime = 5 * time.Minute
+	}
+}
 
 // Options 配置 Redis 控制面。
 type Options struct {
@@ -128,6 +151,7 @@ func New(ctx context.Context, o Options) (*Plane, error) {
 			// 解析错误可能带连接串片段：不转述。
 			return nil, errors.New("连接串不合格式（Redis）")
 		}
+		ApplyPoolDefaults(parsed)
 		client, owns = goredis.NewClient(parsed), true
 	}
 	prefix := o.Prefix

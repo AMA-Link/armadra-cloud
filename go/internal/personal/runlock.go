@@ -1,22 +1,14 @@
 package personal
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 )
 
 // serve 的运行标记：<data-dir>/serve.pid（0600，只有进程号）。personal migrate 看到活着的
 // serve 就拒绝——换存储要先停服。serve 正常退出时删掉；崩溃留下的标记按进程是否还活着判断。
-
-func pidAlive(pid int) bool {
-	err := syscall.Kill(pid, 0)
-	// EPERM：进程在，只是不归我们管。
-	return err == nil || errors.Is(err, syscall.EPERM)
-}
 
 // HoldRunLock 写下本进程号；答一个释放函数（只删自己写的那份）。写不出来时不拦 serve（标记只是
 // 给 migrate 看的），释放函数照样可用。

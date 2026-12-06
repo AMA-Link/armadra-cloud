@@ -431,3 +431,19 @@ func TestLivenessPingKeepsSubscriptionWorking(t *testing.T) {
 		t.Fatal("活性检查不该把正常的连接判成断线")
 	}
 }
+
+func TestApplyPoolDefaults(t *testing.T) {
+	o := &goredis.Options{}
+	cr.ApplyPoolDefaults(o)
+	if o.PoolSize < 8 || o.PoolSize > 32 {
+		t.Fatalf("PoolSize 应在 [8, 32]：%d", o.PoolSize)
+	}
+	if o.DialTimeout != 5*time.Second || o.ReadTimeout != 5*time.Second || o.WriteTimeout != 5*time.Second || o.PoolTimeout != 5*time.Second || o.ConnMaxIdleTime != 5*time.Minute {
+		t.Fatalf("缺省超时不对：%+v", o)
+	}
+	custom := &goredis.Options{PoolSize: 64, DialTimeout: 2 * time.Second, ReadTimeout: 3 * time.Second}
+	cr.ApplyPoolDefaults(custom)
+	if custom.PoolSize != 64 || custom.DialTimeout != 2*time.Second || custom.ReadTimeout != 3*time.Second {
+		t.Fatalf("显式配置不应被覆盖：%+v", custom)
+	}
+}

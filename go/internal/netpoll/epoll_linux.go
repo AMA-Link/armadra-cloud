@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -22,6 +24,11 @@ const (
 	batch = 64
 	// scratchSize 是循环共用的读暂存区。
 	scratchSize = 128 << 10
+	// maxWritev 是单次 writev 最多合并的队列切片数（远低于 Linux IOV_MAX=1024）。
+	maxWritev = 64
+	// smallStackWrite 是 WriteParts 队列为空时用栈缓冲合并成单次 syscall.Write 的上限：
+	// 小帧直接栈拼一次 write 比组装 iovec 调 writev 更省开销。
+	smallStackWrite = 512
 )
 
 // loop 是一个 epoll 循环。
@@ -31,6 +38,7 @@ type loop struct {
 	mu      sync.RWMutex
 	conns   map[int32]*econn
 	scratch []byte
+	iovs    [maxWritev][]byte // 单循环复用的 writev 切片表，避免 flush 堆分配
 	stopped atomic.Bool
 }
 
@@ -147,7 +155,7 @@ type econn struct {
 	closing bool
 	paused  bool
 	armed   uint32
-	out     [][]byte
+	out     []outItem
 	ack     []int
 	outOff  int
 	ctlQ    ctlBytes
@@ -186,6 +194,23 @@ func (c *econn) Write(b []byte, ack int) bool {
 	}
 	sent, broken, overflow := c.queueLocked(b, ack)
 	c.mu.Unlock()
+	return c.finishWrite(sent, broken, overflow, ack)
+}
+
+// WriteParts 实现 Conn：队列空时尝试直接写出（小帧栈拼 write，大帧 writev 零拷贝），
+// 仅把未写完的尾部拷贝进分级缓冲池排队，返回后 hdr 与 payload 即可复用。
+func (c *econn) WriteParts(hdr, payload []byte, ack int) bool {
+	c.mu.Lock()
+	if c.closed || c.closing {
+		c.mu.Unlock()
+		return false
+	}
+	sent, broken, overflow := c.queuePartsDirectLocked(hdr, payload, ack)
+	c.mu.Unlock()
+	return c.finishWrite(sent, broken, overflow, ack)
+}
+
+func (c *econn) finishWrite(sent, broken, overflow bool, ack int) bool {
 	if overflow {
 		// 对端读得太慢：整条队列（含这一帧，ack 经 OnSent 报告）作废，断开。
 		c.closeNow(ErrQueueOverflow)
@@ -217,7 +242,7 @@ func (c *econn) queueLocked(b []byte, ack int) (sent, broken, overflow bool) {
 		}
 		c.outOff = max(n, 0)
 	}
-	c.out = append(c.out, b)
+	c.out = append(c.out, outItem{buf: b})
 	c.ack = append(c.ack, ack)
 	if c.ctlQ.add(len(b), ack) {
 		return false, false, true
@@ -226,34 +251,209 @@ func (c *econn) queueLocked(b []byte, ack int) (sent, broken, overflow bool) {
 	return false, false, false
 }
 
+// queuePartsDirectLocked 是 WriteParts 的生产热路径：直接调 syscall.Write / unix.Writev，
+// 让栈缓冲与 2 元素 iov 数组留在栈上，避免通过函数值传参触发逃逸分析堆分配。
+func (c *econn) queuePartsDirectLocked(hdr, payload []byte, ack int) (sent, broken, overflow bool) {
+	total := len(hdr) + len(payload)
+	if len(c.out) == 0 {
+		if total == 0 {
+			return true, false, false
+		}
+		var n int
+		var err error
+		switch {
+		case len(hdr) == 0:
+			n, err = syscall.Write(c.fd, payload)
+		case len(payload) == 0:
+			n, err = syscall.Write(c.fd, hdr)
+		case total <= smallStackWrite:
+			var stack [smallStackWrite]byte
+			copy(stack[:], hdr)
+			copy(stack[len(hdr):], payload)
+			n, err = syscall.Write(c.fd, stack[:total])
+		default:
+			var vecs [2][]byte
+			vecs[0] = hdr
+			vecs[1] = payload
+			n, err = unix.Writev(c.fd, vecs[:])
+		}
+		return c.enqueuePartsRemainderLocked(hdr, payload, total, n, err, ack)
+	}
+	return c.enqueuePartsFullLocked(hdr, payload, total, ack)
+}
+
+// queuePartsLocked 是带可注入写函数的版本，供单元测试精确验证部分写入切分。
+func (c *econn) queuePartsLocked(
+	hdr, payload []byte, ack int,
+	write1 func(int, []byte) (int, error),
+	writev func(int, [][]byte) (int, error),
+) (sent, broken, overflow bool) {
+	total := len(hdr) + len(payload)
+	if len(c.out) == 0 {
+		if total == 0 {
+			return true, false, false
+		}
+		var n int
+		var err error
+		switch {
+		case len(hdr) == 0:
+			n, err = write1(c.fd, payload)
+		case len(payload) == 0:
+			n, err = write1(c.fd, hdr)
+		case total <= smallStackWrite:
+			var stack [smallStackWrite]byte
+			copy(stack[:], hdr)
+			copy(stack[len(hdr):], payload)
+			n, err = write1(c.fd, stack[:total])
+		default:
+			var vecs [2][]byte
+			vecs[0] = hdr
+			vecs[1] = payload
+			n, err = writev(c.fd, vecs[:])
+		}
+		return c.enqueuePartsRemainderLocked(hdr, payload, total, n, err, ack)
+	}
+	return c.enqueuePartsFullLocked(hdr, payload, total, ack)
+}
+
+func (c *econn) enqueuePartsRemainderLocked(hdr, payload []byte, total, n int, err error, ack int) (sent, broken, overflow bool) {
+	if n == total {
+		return true, false, false
+	}
+	if err != nil && err != syscall.EAGAIN && err != syscall.EINTR {
+		return false, true, false
+	}
+	written := max(n, 0)
+	rem := total - written
+	pb, buf := getWriteBuf(rem)
+	if written < len(hdr) {
+		k := copy(buf, hdr[written:])
+		copy(buf[k:], payload)
+	} else {
+		copy(buf, payload[written-len(hdr):])
+	}
+	c.out = append(c.out, outItem{buf: buf, pb: pb})
+	c.ack = append(c.ack, ack)
+	c.outOff = 0
+	if c.ctlQ.add(len(buf), ack) {
+		return false, false, true
+	}
+	c.rearmLocked()
+	return false, false, false
+}
+
+func (c *econn) enqueuePartsFullLocked(hdr, payload []byte, total, ack int) (sent, broken, overflow bool) {
+	pb, buf := getWriteBuf(total)
+	copy(buf, hdr)
+	copy(buf[len(hdr):], payload)
+	c.out = append(c.out, outItem{buf: buf, pb: pb})
+	c.ack = append(c.ack, ack)
+	if c.ctlQ.add(len(buf), ack) {
+		return false, false, true
+	}
+	c.rearmLocked()
+	return false, false, false
+}
+
+// advanceLocked 按已写出的 n 字节推进写队列，归还写完的池化缓冲并汇总 ack。
+func (c *econn) advanceLocked(n int) int {
+	acked := 0
+	for len(c.out) > 0 {
+		item := c.out[0]
+		rem := len(item.buf) - c.outOff
+		if n < rem {
+			c.outOff += n
+			break
+		}
+		n -= rem
+		acked += c.ack[0]
+		c.ctlQ.sub(len(item.buf), c.ack[0])
+		item.pb.put()
+		c.out[0] = outItem{}
+		c.out, c.ack, c.outOff = c.out[1:], c.ack[1:], 0
+	}
+	return acked
+}
+
+// drainLocked 排空写队列：多帧时批量合并最多 maxWritev 切片做一次 writev，减少拥塞下的系统调用次数。
+func (c *econn) drainLocked(
+	write1 func(int, []byte) (int, error),
+	writev func(int, [][]byte) (int, error),
+) (acked int, broken bool) {
+	var vecBuf *[maxWritev][]byte
+	if c.l != nil {
+		vecBuf = &c.l.iovs
+	} else {
+		vecBuf = new([maxWritev][]byte)
+	}
+	for len(c.out) > 0 {
+		var n, batchBytes int
+		var err error
+		if len(c.out) == 1 {
+			b := c.out[0].buf[c.outOff:]
+			batchBytes = len(b)
+			if batchBytes == 0 {
+				acked += c.advanceLocked(0)
+				continue
+			}
+			if write1 == nil {
+				n, err = syscall.Write(c.fd, b)
+			} else {
+				n, err = write1(c.fd, b)
+			}
+		} else {
+			k := min(len(c.out), maxWritev)
+			vecs := vecBuf[:k]
+			for i := 0; i < k; i++ {
+				b := c.out[i].buf
+				if i == 0 && c.outOff > 0 {
+					b = b[c.outOff:]
+				}
+				vecs[i] = b
+				batchBytes += len(b)
+			}
+			if batchBytes == 0 {
+				clear(vecs)
+				acked += c.advanceLocked(0)
+				continue
+			}
+			if writev == nil {
+				n, err = unix.Writev(c.fd, vecs)
+			} else {
+				n, err = writev(c.fd, vecs)
+			}
+			clear(vecs)
+		}
+		if n > 0 {
+			acked += c.advanceLocked(n)
+		}
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			if err != syscall.EAGAIN && err != syscall.EWOULDBLOCK {
+				broken = true
+			}
+			break
+		}
+		if n < batchBytes {
+			// 短写且未报错：内核发送缓冲已满，等下一次 EPOLLOUT。
+			break
+		}
+	}
+	if len(c.out) == 0 {
+		c.out, c.ack = nil, nil
+	}
+	return acked, broken
+}
+
 func (c *econn) flush() {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return
 	}
-	acked, broken := 0, false
-	for len(c.out) > 0 {
-		f := c.out[0]
-		n, err := syscall.Write(c.fd, f[c.outOff:])
-		if n > 0 {
-			c.outOff += n
-		}
-		if c.outOff == len(f) {
-			acked += c.ack[0]
-			c.ctlQ.sub(len(f), c.ack[0])
-			c.out[0] = nil
-			c.out, c.ack, c.outOff = c.out[1:], c.ack[1:], 0
-			continue
-		}
-		if err != nil && err != syscall.EAGAIN && err != syscall.EINTR {
-			broken = true
-		}
-		break
-	}
-	if len(c.out) == 0 {
-		c.out, c.ack = nil, nil
-	}
+	acked, broken := c.drainLocked(nil, nil)
 	done := c.closing && len(c.out) == 0
 	c.rearmLocked()
 	c.mu.Unlock()
@@ -339,7 +539,11 @@ func (c *econn) closeNow(err error) {
 	for _, a := range c.ack {
 		dropped += a
 	}
-	c.out, c.ack, c.ctlQ = nil, nil, 0
+	for i := range c.out {
+		c.out[i].pb.put()
+		c.out[i] = outItem{}
+	}
+	c.out, c.ack, c.outOff, c.ctlQ = nil, nil, 0, 0
 	if c.timer != nil {
 		c.timer.Stop()
 	}

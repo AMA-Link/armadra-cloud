@@ -42,6 +42,7 @@ type DB struct {
 	db     *sql.DB
 	conn   *sql.Conn
 	q      *safeConn
+	ready  bool
 	closed bool
 }
 
@@ -155,6 +156,7 @@ func Open(ctx context.Context, path string, options Options) (*DB, error) {
 		}
 		return nil, wrapOpenError(path, err)
 	}
+	db.ready = true
 	return db, nil
 }
 
@@ -195,8 +197,15 @@ func (d *DB) prepare(ctx context.Context, create bool, migrations []store.Migrat
 			return err
 		}
 	}
-	if _, err := d.conn.ExecContext(ctx, "PRAGMA foreign_keys = ON"); err != nil {
-		return err
+	for _, pragma := range []string{
+		"PRAGMA foreign_keys = ON",
+		"PRAGMA synchronous = NORMAL",
+		"PRAGMA temp_store = MEMORY",
+		"PRAGMA cache_size = -16000",
+	} {
+		if _, err := d.conn.ExecContext(ctx, pragma); err != nil {
+			return err
+		}
 	}
 	_, err := d.migrate(ctx, migrations, now)
 	return err
@@ -215,6 +224,9 @@ func (d *DB) Close() error {
 		return nil
 	}
 	d.closed = true
+	if d.ready {
+		_, _ = d.conn.ExecContext(context.Background(), "PRAGMA optimize")
+	}
 	_ = d.conn.Close()
 	return d.db.Close()
 }

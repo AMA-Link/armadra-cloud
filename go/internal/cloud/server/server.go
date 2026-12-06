@@ -153,7 +153,7 @@ func Serve(ctx context.Context, cfg *config.Config, deps Deps) (*Running, error)
 
 	// 1. 账本：不自动迁移。
 	db, err := postgres.Open(ctx, postgres.Options{
-		URL: cfg.DatabaseURL, ApplicationName: "armadra-cloud", NoMigrate: true, MasterKey: cfg.MasterKey,
+		URL: cfg.DatabaseURL, MaxConns: int32(cfg.DBMaxConns), ApplicationName: "armadra-cloud", NoMigrate: true, MasterKey: cfg.MasterKey,
 		OnError: func(operation string, err error) {
 			logger.Warn("存储后台操作失败", obs.Operation(operation), obs.Error(err))
 		},

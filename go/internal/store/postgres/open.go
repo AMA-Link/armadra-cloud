@@ -40,6 +40,10 @@ type Options struct {
 	Schema string
 	// MaxConns 是连接池上限；缺省 10。
 	MaxConns int32
+	// MaxConnIdleTime 是空闲连接最长保留时长；缺省 5 分钟。
+	MaxConnIdleTime time.Duration
+	// MaxConnLifetime 是单条连接最长存活时长；缺省 30 分钟。
+	MaxConnLifetime time.Duration
 	// ApplicationName 在 pg_stat_activity 里看得到。
 	ApplicationName string
 	// Migrations 缺省用随包的。
@@ -124,6 +128,14 @@ func connect(ctx context.Context, options Options) (*pgxpool.Pool, error) {
 	config.MaxConns = 10
 	if options.MaxConns > 0 {
 		config.MaxConns = options.MaxConns
+	}
+	config.MaxConnIdleTime = 5 * time.Minute
+	if options.MaxConnIdleTime > 0 {
+		config.MaxConnIdleTime = options.MaxConnIdleTime
+	}
+	config.MaxConnLifetime = 30 * time.Minute
+	if options.MaxConnLifetime > 0 {
+		config.MaxConnLifetime = options.MaxConnLifetime
 	}
 	if options.Schema != "" {
 		config.ConnConfig.RuntimeParams["search_path"] = options.Schema

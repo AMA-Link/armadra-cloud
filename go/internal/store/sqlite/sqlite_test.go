@@ -295,3 +295,22 @@ func TestRotateKey(t *testing.T) {
 		}
 	}
 }
+
+func TestPerfPragmasApplied(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "relay.db")
+	db, err := sqlite.Open(context.Background(), path, sqlite.Options{Create: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// 关闭后再次打开与关闭也能正常执行 PRAGMA 配置与 optimize。
+	db2, err := sqlite.Open(context.Background(), path, sqlite.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db2.Close(); err != nil {
+		t.Fatal(err)
+	}
+}

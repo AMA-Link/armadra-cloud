@@ -107,27 +107,51 @@ func unmask(b, key []byte) {
 	}
 }
 
-// serverFrame 编一个服务端帧（不带掩码、FIN 置位）。
-func serverFrame(op byte, payload []byte) []byte {
-	n := len(payload)
-	var hdr [10]byte
-	h := 2
-	hdr[0] = 0x80 | op
+// writeServerHeader 把服务端帧头（不带掩码、FIN 置位）写进 dst，返回帧头长度（2、4 或 10）。
+func writeServerHeader(dst *[10]byte, op byte, n int) int {
+	dst[0] = 0x80 | op
 	switch {
 	case n < 126:
-		hdr[1] = byte(n)
+		dst[1] = byte(n)
+		return 2
 	case n <= 0xffff:
-		hdr[1] = 126
-		binary.BigEndian.PutUint16(hdr[2:], uint16(n))
-		h = 4
+		dst[1] = 126
+		binary.BigEndian.PutUint16(dst[2:4], uint16(n))
+		return 4
 	default:
-		hdr[1] = 127
-		binary.BigEndian.PutUint64(hdr[2:], uint64(n))
-		h = 10
+		dst[1] = 127
+		binary.BigEndian.PutUint64(dst[2:10], uint64(n))
+		return 10
 	}
-	out := make([]byte, h+n)
+}
+
+// serverFrame 编一个服务端帧（不带掩码、FIN 置位）。
+func serverFrame(op byte, payload []byte) []byte {
+	var hdr [10]byte
+	h := writeServerHeader(&hdr, op, len(payload))
+	out := make([]byte, h+len(payload))
 	copy(out, hdr[:h])
 	copy(out[h:], payload)
+	return out
+}
+
+// 空载荷的 PONG 与关闭帧只读复用，省掉每次回复的堆分配。
+var (
+	pongEmptyFrame  = serverFrame(opPong, nil)
+	closeEmptyFrame = serverFrame(opClose, nil)
+)
+
+// serverCloseFrame 一次分配编出服务端关闭帧（2 字节关闭码 + UTF-8 原因），避免 closePayload 的中间分配。
+func serverCloseFrame(code int, reason string) []byte {
+	if len(reason) > 123 {
+		reason = reason[:123]
+	}
+	n := 2 + len(reason)
+	out := make([]byte, 2+n)
+	out[0] = 0x80 | opClose
+	out[1] = byte(n)
+	binary.BigEndian.PutUint16(out[2:4], uint16(code))
+	copy(out[4:], reason)
 	return out
 }
 
