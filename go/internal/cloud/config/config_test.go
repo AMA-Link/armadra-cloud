@@ -344,3 +344,46 @@ func TestPasswordAuthSwitch(t *testing.T) {
 		t.Fatalf("off 且配了第三方登录不警告：%v %v", c.Warnings, err)
 	}
 }
+
+func TestDBMaxConnsValidation(t *testing.T) {
+	t.Run("缺省为 DefaultDBMaxConns", func(t *testing.T) {
+		c, err := config.Load(base())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.DBMaxConns != config.DefaultDBMaxConns {
+			t.Fatalf("DBMaxConns=%d want=%d", c.DBMaxConns, config.DefaultDBMaxConns)
+		}
+	})
+
+	t.Run("非正整数与非法取值全部拒绝", func(t *testing.T) {
+		for _, bad := range []string{"0", "-1", "-42", "abc", "10.5", "10x", "1 2"} {
+			t.Run(bad, func(t *testing.T) {
+				_, err := config.Load(with(map[string]string{"DB_MAX_CONNS": bad}))
+				if err == nil || !strings.Contains(err.Error(), "ARMADRA_CLOUD_DB_MAX_CONNS") || !strings.Contains(err.Error(), "正整数") {
+					t.Fatalf("DB_MAX_CONNS=%q 应被拒绝：got %v", bad, err)
+				}
+			})
+		}
+	})
+
+	t.Run("正整数被接受（含首尾空白）", func(t *testing.T) {
+		for _, tc := range []struct {
+			raw  string
+			want int
+		}{
+			{"1", 1},
+			{"10", 10},
+			{"32", 32},
+			{" 64 ", 64},
+		} {
+			c, err := config.Load(with(map[string]string{"DB_MAX_CONNS": tc.raw}))
+			if err != nil {
+				t.Fatalf("DB_MAX_CONNS=%q 应通过：%v", tc.raw, err)
+			}
+			if c.DBMaxConns != tc.want {
+				t.Fatalf("DB_MAX_CONNS=%q -> %d, want %d", tc.raw, c.DBMaxConns, tc.want)
+			}
+		}
+	})
+}

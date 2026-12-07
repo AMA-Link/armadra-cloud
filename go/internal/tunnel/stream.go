@@ -15,13 +15,17 @@ const headroom = protocol.FrameHeaderBytes
 
 // 上行载荷缓冲池：按块大小分档复用，避免热路径每条 DATA 都触发堆分配。
 // 每个块带引用计数，直到 pending、out 与写协程全部归还后才放回池。
+// 极小载荷（<= 64 B，如终端按键或 1 字节背压帧）直接精确分配，避免 4 KiB 池把小帧积压放大数百倍。
 const (
+	chunkPoolMin    = 64 + headroom
+	chunkPoolTiny   = 512 + headroom
 	chunkPoolSmall  = 4<<10 + headroom
 	chunkPoolMedium = 16<<10 + headroom
 	chunkPoolLarge  = protocol.MaxDataChunk + headroom
 )
 
 var (
+	tinyChunkPool   = sync.Pool{New: func() any { return &chunkBuf{buf: make([]byte, chunkPoolTiny)} }}
 	smallChunkPool  = sync.Pool{New: func() any { return &chunkBuf{buf: make([]byte, chunkPoolSmall)} }}
 	mediumChunkPool = sync.Pool{New: func() any { return &chunkBuf{buf: make([]byte, chunkPoolMedium)} }}
 	largeChunkPool  = sync.Pool{New: func() any { return &chunkBuf{buf: make([]byte, chunkPoolLarge)} }}
@@ -36,6 +40,10 @@ type chunkBuf struct {
 func allocChunk(need int) (*chunkBuf, []byte) {
 	var pool *sync.Pool
 	switch {
+	case need <= chunkPoolMin:
+		return nil, make([]byte, need)
+	case need <= chunkPoolTiny:
+		pool = &tinyChunkPool
 	case need <= chunkPoolSmall:
 		pool = &smallChunkPool
 	case need <= chunkPoolMedium:

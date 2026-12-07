@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -433,17 +434,76 @@ func TestLivenessPingKeepsSubscriptionWorking(t *testing.T) {
 }
 
 func TestApplyPoolDefaults(t *testing.T) {
-	o := &goredis.Options{}
-	cr.ApplyPoolDefaults(o)
-	if o.PoolSize < 8 || o.PoolSize > 32 {
-		t.Fatalf("PoolSize 应在 [8, 32]：%d", o.PoolSize)
-	}
-	if o.DialTimeout != 5*time.Second || o.ReadTimeout != 5*time.Second || o.WriteTimeout != 5*time.Second || o.PoolTimeout != 5*time.Second || o.ConnMaxIdleTime != 5*time.Minute {
-		t.Fatalf("缺省超时不对：%+v", o)
-	}
-	custom := &goredis.Options{PoolSize: 64, DialTimeout: 2 * time.Second, ReadTimeout: 3 * time.Second}
-	cr.ApplyPoolDefaults(custom)
-	if custom.PoolSize != 64 || custom.DialTimeout != 2*time.Second || custom.ReadTimeout != 3*time.Second {
-		t.Fatalf("显式配置不应被覆盖：%+v", custom)
-	}
+	t.Run("零值补齐全部缺省超时且连接池上限落在 [8, 32]", func(t *testing.T) {
+		o := &goredis.Options{}
+		cr.ApplyPoolDefaults(o)
+		if o.PoolSize < 8 || o.PoolSize > 32 {
+			t.Fatalf("PoolSize 应在 [8, 32]：%d", o.PoolSize)
+		}
+		if o.DialTimeout != 5*time.Second || o.ReadTimeout != 5*time.Second || o.WriteTimeout != 5*time.Second || o.PoolTimeout != 5*time.Second || o.ConnMaxIdleTime != 5*time.Minute {
+			t.Fatalf("缺省超时不对：%+v", o)
+		}
+	})
+
+	t.Run("PoolSize 随 GOMAXPROCS 在 [8, 32] 内有界缩放", func(t *testing.T) {
+		prev := runtime.GOMAXPROCS(0)
+		defer runtime.GOMAXPROCS(prev)
+		for _, tc := range []struct {
+			procs int
+			want  int
+		}{
+			{1, 8},
+			{2, 8},
+			{4, 16},
+			{8, 32},
+			{16, 32},
+		} {
+			runtime.GOMAXPROCS(tc.procs)
+			o := &goredis.Options{}
+			cr.ApplyPoolDefaults(o)
+			if o.PoolSize != tc.want {
+				t.Fatalf("GOMAXPROCS=%d -> PoolSize=%d, want=%d", tc.procs, o.PoolSize, tc.want)
+			}
+		}
+	})
+
+	t.Run("部分显式配置保留，未配置项补齐缺省", func(t *testing.T) {
+		custom := &goredis.Options{PoolSize: 64, DialTimeout: 2 * time.Second, ReadTimeout: 3 * time.Second}
+		cr.ApplyPoolDefaults(custom)
+		if custom.PoolSize != 64 || custom.DialTimeout != 2*time.Second || custom.ReadTimeout != 3*time.Second {
+			t.Fatalf("显式配置不应被覆盖：%+v", custom)
+		}
+		if custom.WriteTimeout != 5*time.Second || custom.PoolTimeout != 5*time.Second || custom.ConnMaxIdleTime != 5*time.Minute {
+			t.Fatalf("未显式配置的项应补缺省：%+v", custom)
+		}
+	})
+
+	t.Run("全部显式覆盖（含 -1 禁超时）均完整保留", func(t *testing.T) {
+		full := &goredis.Options{
+			PoolSize:        4,
+			DialTimeout:     1 * time.Second,
+			ReadTimeout:     -1,
+			WriteTimeout:    -1,
+			PoolTimeout:     9 * time.Second,
+			ConnMaxIdleTime: 2 * time.Minute,
+		}
+		cr.ApplyPoolDefaults(full)
+		if full.PoolSize != 4 || full.DialTimeout != time.Second || full.ReadTimeout != -1 || full.WriteTimeout != -1 || full.PoolTimeout != 9*time.Second || full.ConnMaxIdleTime != 2*time.Minute {
+			t.Fatalf("全部显式配置不应被覆盖：%+v", full)
+		}
+	})
+
+	t.Run("ParseURL 显式参数不被 ApplyPoolDefaults 覆盖，缺失项补缺省", func(t *testing.T) {
+		parsed, err := goredis.ParseURL("redis://127.0.0.1:6379/0?pool_size=14&dial_timeout=2s&read_timeout=7s&conn_max_idle_time=3m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cr.ApplyPoolDefaults(parsed)
+		if parsed.PoolSize != 14 || parsed.DialTimeout != 2*time.Second || parsed.ReadTimeout != 7*time.Second || parsed.ConnMaxIdleTime != 3*time.Minute {
+			t.Fatalf("URL 显式参数被覆盖：%+v", parsed)
+		}
+		if parsed.WriteTimeout != 5*time.Second || parsed.PoolTimeout != 5*time.Second {
+			t.Fatalf("URL 未设参数应补缺省：%+v", parsed)
+		}
+	})
 }
