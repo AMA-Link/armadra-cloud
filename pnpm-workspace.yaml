@@ -8,6 +8,8 @@ minimumReleaseAge: 10080
 minimumReleaseAgeExclude:
   - globals@17.13.0
   - knip@6.39.0
+  # 安全补丁（GHSA-3924-r96c-gp9w），发布不满 7 天。
+  - minimatch@11.0.10
 
 allowBuilds:
   esbuild: true
@@ -18,6 +20,9 @@ storeDir: .pnpm-store
 overrides:
   # GHSA-68fv-2mgg-jv7q：只在 vitest 开发链（magicast、postcss）。
   source-map-js: 1.2.2
-  # GHSA-g3hv-75wg-m249：minimatch 7.x 至 11.0.0，只在 typescript-eslint 的 lint 开发链。
-  # 跨大版本（上游范围还没放到 11）；11.x 的具名导出不变，同时带 ESM 与 CJS。
-  "minimatch@>=7.0.0 <11.0.1": 11.0.4
+  # GHSA-ghv9-86vm-4v8m、GHSA-m6qr-m48x-3xhh、GHSA-w3gc-668g-rf8f：cross-spawn 7.0.6，只在 eslint 开发链。
+  "cross-spawn@>=7.0.0 <7.1.2": 7.1.2
+  # GHSA-g3hv-75wg-m249、GHSA-cf2h-pxjq-68xw、GHSA-c859-jr93-m5j4、GHSA-hqmv-qgp3-jx75、GHSA-3924-r96c-gp9w：
+  # minimatch 7.x 至 11.0.9，只在 eslint / typescript-eslint 的 lint 开发链。
+  # 跨大版本（typescript-eslint 上游范围还没放到 11）；11.x 的具名导出不变，同时带 ESM 与 CJS。
+  "minimatch@>=7.0.0 <11.0.10": 11.0.10
