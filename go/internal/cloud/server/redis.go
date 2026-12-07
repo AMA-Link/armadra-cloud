@@ -9,6 +9,8 @@ import (
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
+
+	ctlredis "github.com/AMA-Link/armadra-cloud/go/internal/control/redis"
 )
 
 // minRedis 是要求的最低 Redis 版本：HPEXPIRE（relay:nodes 的字段过期）要 7.4。
@@ -21,6 +23,7 @@ func OpenRedis(ctx context.Context, url string) (goredis.UniversalClient, error)
 		// 解析错误可能带连接串片段：不转述。
 		return nil, errors.New("连接串不合格式（Redis）")
 	}
+	ctlredis.ApplyPoolDefaults(options)
 	client := goredis.NewClient(options)
 	check, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()

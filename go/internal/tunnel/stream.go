@@ -2,6 +2,8 @@ package tunnel
 
 import (
 	"encoding/binary"
+	"sync"
+	"sync/atomic"
 
 	"github.com/AMA-Link/armadra-cloud/go/internal/protocol"
 	"github.com/AMA-Link/armadra-cloud/go/internal/traffic"
@@ -11,13 +13,65 @@ import (
 // 发出时把帧头写进「已经发走的字节」或预留位，整块只拷贝一次。
 const headroom = protocol.FrameHeaderBytes
 
+// 上行载荷缓冲池：按块大小分档复用，避免热路径每条 DATA 都触发堆分配。
+// 每个块带引用计数，直到 pending、out 与写协程全部归还后才放回池。
+const (
+	chunkPoolSmall  = 4<<10 + headroom
+	chunkPoolMedium = 16<<10 + headroom
+	chunkPoolLarge  = protocol.MaxDataChunk + headroom
+)
+
+var (
+	smallChunkPool  = sync.Pool{New: func() any { return &chunkBuf{buf: make([]byte, chunkPoolSmall)} }}
+	mediumChunkPool = sync.Pool{New: func() any { return &chunkBuf{buf: make([]byte, chunkPoolMedium)} }}
+	largeChunkPool  = sync.Pool{New: func() any { return &chunkBuf{buf: make([]byte, chunkPoolLarge)} }}
+)
+
+type chunkBuf struct {
+	buf  []byte
+	pool *sync.Pool
+	refs atomic.Int32
+}
+
+func allocChunk(need int) (*chunkBuf, []byte) {
+	var pool *sync.Pool
+	switch {
+	case need <= chunkPoolSmall:
+		pool = &smallChunkPool
+	case need <= chunkPoolMedium:
+		pool = &mediumChunkPool
+	case need <= chunkPoolLarge:
+		pool = &largeChunkPool
+	default:
+		return nil, make([]byte, need)
+	}
+	cb := pool.Get().(*chunkBuf)
+	cb.pool = pool
+	cb.refs.Store(1)
+	return cb, cb.buf[:need]
+}
+
+func (cb *chunkBuf) retain() {
+	if cb != nil {
+		cb.refs.Add(1)
+	}
+}
+
+func (cb *chunkBuf) release() {
+	if cb != nil && cb.refs.Add(-1) == 0 {
+		cb.pool.Put(cb)
+	}
+}
+
 type pendingChunk struct {
+	cb  *chunkBuf
 	buf []byte
 	off int
 }
 
 // segment 是已经扣过信用、等写协程出队的一段载荷。
 type segment struct {
+	cb     *chunkBuf
 	buf    []byte
 	off, n int
 	end    bool
@@ -75,9 +129,9 @@ func (s *Stream) Send(p []byte) bool {
 		t.mu.Unlock()
 		return true
 	}
-	buf := make([]byte, headroom+len(p))
+	cb, buf := allocChunk(headroom + len(p))
 	copy(buf[headroom:], p)
-	s.pending = append(s.pending, pendingChunk{buf: buf, off: headroom})
+	s.pending = append(s.pending, pendingChunk{cb: cb, buf: buf, off: headroom})
 	s.pendingBytes += len(p)
 	drained := t.flushPendingLocked(s)
 	t.mu.Unlock()
@@ -185,6 +239,14 @@ func (s *Stream) destroyLocked() int {
 	dropped := s.outN
 	s.destroyed = true
 	s.t.untailLocked(s)
+	for i := range s.pending {
+		s.pending[i].cb.release()
+		s.pending[i] = pendingChunk{}
+	}
+	for i := range s.out {
+		s.out[i].cb.release()
+		s.out[i] = segment{}
+	}
 	s.pending, s.pendingBytes, s.out, s.outN = nil, 0, nil, 0
 	s.unparkLocked()
 	return dropped
@@ -206,8 +268,8 @@ func (s *Stream) unparkLocked() {
 	}
 }
 
-// popLocked 取出下一帧；帧头写进块前面的预留位（或已经发走的字节）。
-func (s *Stream) popLocked() []byte {
+// popLocked 取出下一帧与对应的缓冲引用；帧头写进块前面的预留位（或已经发走的字节）。
+func (s *Stream) popLocked() ([]byte, *chunkBuf) {
 	sg := s.out[0]
 	s.out[0] = segment{}
 	s.out = s.out[1:]
@@ -216,10 +278,10 @@ func (s *Stream) popLocked() []byte {
 		b := make([]byte, headroom)
 		b[0] = byte(protocol.FrameEnd)
 		binary.BigEndian.PutUint32(b[1:], s.id)
-		return b
+		return b, nil
 	}
 	frame := sg.buf[sg.off-headroom : sg.off+sg.n]
 	frame[0] = byte(protocol.FrameData)
 	binary.BigEndian.PutUint32(frame[1:headroom], s.id)
-	return frame
+	return frame, sg.cb
 }

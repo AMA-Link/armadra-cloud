@@ -25,6 +25,8 @@ type fakeTransport struct {
 	delay time.Duration
 	// gated 是正卡在 gate 上的 Send 数。
 	gated int
+	// idle 非空时，settle 等写协程真正排空并进入空闲，而不靠固定时长盲等。
+	idle func() bool
 }
 
 type closeRec struct {
@@ -77,8 +79,18 @@ func (f *fakeTransport) count() int {
 	return len(f.frames)
 }
 
-// settle 等到 20 毫秒内没有新帧。
+// settle 等写端把已排队的帧全部交给传输层。
 func (f *fakeTransport) settle() {
+	if f.idle != nil {
+		deadline := time.Now().Add(5 * time.Second)
+		for !f.idle() {
+			if time.Now().After(deadline) {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		return
+	}
 	last := -1
 	for i := 0; i < 200; i++ {
 		n := f.count()
@@ -204,6 +216,7 @@ func newRig(t *testing.T, over func(*tunnel.Config)) *rig {
 		OnHeartbeatMiss: func() { r.mu.Lock(); r.miss++; r.mu.Unlock() },
 		OnPeerGoaway:    func(reason string) { r.mu.Lock(); r.peer = append(r.peer, reason); r.mu.Unlock() },
 	})
+	r.tr.idle = r.tun.WriterIdle
 	r.tun.Start()
 	t.Cleanup(func() { r.tun.Close(protocol.CloseNormal, "cleanup") })
 	return r

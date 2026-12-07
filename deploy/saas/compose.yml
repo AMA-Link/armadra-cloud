@@ -42,7 +42,14 @@ x-logging: &logging
     max-size: ${LOG_MAX_SIZE:-20m}
     max-file: ${LOG_MAX_FILE:-5}
 
+# 文件描述符上限：高并发长连接需要高于默认 1024 的软硬限制。
+x-ulimits: &ulimits
+  nofile:
+    soft: 65536
+    hard: 65536
+
 x-relay-env: &relay-env
+  GOMEMLIMIT: ${RELAY_GOMEMLIMIT:-400MiB}
   RELAY_LISTEN: 0.0.0.0:8443
   RELAY_DOMAIN: ${DOMAIN}
   RELAY_CLOUD_ISSUER: https://app.${DOMAIN}
@@ -83,6 +90,10 @@ services:
       interval: 5s
       timeout: 5s
       retries: 20
+    mem_limit: ${POSTGRES_MEM_LIMIT:-1g}
+    cpus: 2
+    pids_limit: 256
+    ulimits: *ulimits
     logging: *logging
     restart: unless-stopped
 
@@ -125,6 +136,10 @@ services:
       interval: 5s
       timeout: 5s
       retries: 20
+    mem_limit: ${REDIS_MEM_LIMIT:-256m}
+    cpus: 1
+    pids_limit: 128
+    ulimits: *ulimits
     logging: *logging
     restart: unless-stopped
 
@@ -132,9 +147,14 @@ services:
   migrate:
     image: *cloud-image
     command: ["migrate"]
-    environment: *cloud-env
+    environment:
+      <<: *cloud-env
+      GOMEMLIMIT: 200MiB
     secrets: [master_key, cloud_database_url, redis_url]
     networks: [backend]
+    mem_limit: 256m
+    cpus: 1
+    pids_limit: 128
     depends_on:
       postgres:
         condition: service_healthy
@@ -168,6 +188,7 @@ services:
     command: ["serve"]
     environment:
       <<: *cloud-env
+      GOMEMLIMIT: ${CLOUD_GOMEMLIMIT:-400MiB}
       ARMADRA_CLOUD_NAME: ${PLATFORM_NAME:-}
       ARMADRA_CLOUD_REQUIRE_EMAIL_VERIFIED: "1"
       ARMADRA_CLOUD_TRUSTED_PROXY: ${TRUSTED_PROXY:-172.29.88.10/32}
@@ -203,6 +224,10 @@ services:
       - "127.0.0.1:${CLOUD_PORT:-8100}:8100"
     networks: [edge, backend]
     stop_grace_period: 45s
+    mem_limit: ${CLOUD_MEM_LIMIT:-512m}
+    cpus: 2
+    pids_limit: 256
+    ulimits: *ulimits
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -224,6 +249,10 @@ services:
       - "127.0.0.1:${RELAY_A_PORT:-8441}:8443"
     networks: [edge, backend]
     stop_grace_period: 40s
+    mem_limit: ${RELAY_MEM_LIMIT:-512m}
+    cpus: 2
+    pids_limit: 256
+    ulimits: *ulimits
     depends_on:
       cloud:
         condition: service_healthy
@@ -253,6 +282,7 @@ services:
     profiles: ["push"]
     image: *push-relay-image
     environment:
+      GOMEMLIMIT: ${PUSH_RELAY_GOMEMLIMIT:-200MiB}
       ARMADRA_RELAY_SECRET_FILE: /run/secrets/push_relay_secret
       # APNs（iOS）：路径与 Key ID、Team ID、bundle id 都填了才用；路径填 /run/secrets/push_relay_apns_key，.p8 放在 secrets/ 下。
       ARMADRA_RELAY_APNS_KEY_FILE: ${PUSH_RELAY_APNS_KEY_FILE:-}
@@ -271,6 +301,10 @@ services:
     ports:
       - "127.0.0.1:${PUSH_RELAY_PORT:-8095}:8095"
     networks: [edge]
+    mem_limit: ${PUSH_RELAY_MEM_LIMIT:-256m}
+    cpus: 1
+    pids_limit: 128
+    ulimits: *ulimits
     logging: *logging
     restart: unless-stopped
 
@@ -300,6 +334,10 @@ services:
         condition: service_healthy
       relay-b:
         condition: service_healthy
+    mem_limit: ${PROXY_MEM_LIMIT:-256m}
+    cpus: 2
+    pids_limit: 256
+    ulimits: *ulimits
     logging: *logging
     restart: unless-stopped
 

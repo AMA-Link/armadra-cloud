@@ -54,8 +54,12 @@ type edgeConn struct {
 
 	// 只在所属循环的 OnRead 里读写。
 	partial []byte
+	upHdr   [10]byte
 	inFrag  bool
 	broken  bool
+
+	// 只在隧道读协程的 Sink.Data 里串行读写（WriteParts 返回前借用完毕）。
+	downHdr [10]byte
 
 	mu        sync.Mutex
 	s         *tunnel.Stream
@@ -164,14 +168,19 @@ func (ec *edgeConn) Disconnect() {
 
 // ------------------------------------------------------------ netpoll.Handler
 
+// maxPartialRetain 是半帧缓冲原地压缩后最多保留的容量；超过且剩余字节远小于容量时缩回，
+// 避免一次大帧把超大底层数组长期挂在连接上。
+const maxPartialRetain = 64 << 10
+
 // OnRead 解析客户端帧。p 在返回后会被复用，所以跨读的半帧要拷贝。
 func (ec *edgeConn) OnRead(c netpoll.Conn, p []byte) {
 	ec.bind(c)
 	if ec.broken {
 		return
 	}
+	fromPartial := len(ec.partial) > 0
 	data := p
-	if len(ec.partial) > 0 {
+	if fromPartial {
 		ec.partial = append(ec.partial, p...)
 		data = ec.partial
 	}
@@ -199,7 +208,19 @@ func (ec *edgeConn) OnRead(c netpoll.Conn, p []byte) {
 		if rest[0]&0x0f != opPing {
 			ec.lastSeen.Store(time.Now().UnixMilli())
 		}
-		ec.partial = append(make([]byte, 0, len(rest)+4096), rest...)
+		if fromPartial {
+			if off > 0 {
+				if cap(ec.partial) > maxPartialRetain && len(rest) <= cap(ec.partial)/4 {
+					ec.partial = append(make([]byte, 0, max(4096, len(rest)*2)), rest...)
+				} else {
+					copy(ec.partial, rest)
+					ec.partial = ec.partial[:len(rest)]
+				}
+			}
+			// off == 0 时 rest 即 ec.partial 本身，直接复用底层切片，下次 append 几何扩容，避免 O(N²) 拷贝。
+		} else {
+			ec.partial = append(make([]byte, 0, max(4096, len(rest)*2)), rest...)
+		}
 	} else {
 		ec.partial = nil
 	}
@@ -247,7 +268,12 @@ func (ec *edgeConn) frame(c netpoll.Conn, f clientFrame) {
 			ec.protocolError(closePolicyViolation, "ping_flood")
 			return
 		}
-		c.Write(serverFrame(opPong, f.Payload), 0)
+		if len(f.Payload) == 0 {
+			c.Write(pongEmptyFrame, 0)
+		} else {
+			h := writeServerHeader(&ec.upHdr, opPong, len(f.Payload))
+			c.WriteParts(ec.upHdr[:h], f.Payload, 0)
+		}
 	case opPong:
 	}
 }
@@ -312,13 +338,20 @@ func (ec *edgeConn) onCloseFrame(c netpoll.Conn, payload []byte) {
 		}
 	}
 	if !sent {
-		var reply []byte
-		if code != 1005 {
-			reply = closePayload(code, "")
+		if code == 1005 {
+			c.Write(closeEmptyFrame, 0)
+		} else {
+			c.Write(serverCloseFrame(code, ""), 0)
 		}
-		c.Write(serverFrame(opClose, reply), 0)
 	}
 	c.CloseAfterFlush(closeGrace)
+}
+
+func (ec *edgeConn) stopEndTimerLocked() {
+	if ec.endTimer != nil {
+		ec.endTimer.Stop()
+		ec.endTimer = nil
+	}
 }
 
 // armEndGrace：客户端已关，源 5 秒不回 END 就重置。
@@ -360,7 +393,7 @@ func (ec *edgeConn) closeGracefully(code int, reason string) {
 	c := ec.c
 	ec.closeTimer = time.AfterFunc(closeGrace, func() { c.Close() })
 	ec.mu.Unlock()
-	if !c.Write(serverFrame(opClose, closePayload(code, reason)), 0) {
+	if !c.Write(serverCloseFrame(code, reason), 0) {
 		c.Close()
 	}
 }
@@ -387,7 +420,10 @@ func (ec *edgeConn) OnClose(c netpoll.Conn, cerr error) {
 	code := ec.closeCode
 	if ec.closeTimer != nil {
 		ec.closeTimer.Stop()
+		ec.closeTimer = nil
 	}
+	ec.stopEndTimerLocked()
+	ec.early = nil
 	ec.mu.Unlock()
 	if !recv && s != nil {
 		s.Abort() // 掉线：RST clientGone
@@ -432,7 +468,8 @@ func (ec *edgeConn) Data(s *tunnel.Stream, p []byte) {
 		return
 	}
 	ec.bytesDown.Add(int64(len(p)))
-	if !c.Write(serverFrame(opBinary, p), len(p)) {
+	h := writeServerHeader(&ec.downHdr, opBinary, len(p))
+	if !c.WriteParts(ec.downHdr[:h], p, len(p)) {
 		s.Consumed(len(p))
 	}
 }
@@ -442,6 +479,7 @@ func (ec *edgeConn) End(s *tunnel.Stream) {
 	ec.attach(s)
 	ec.mu.Lock()
 	ec.srcDone = true
+	ec.stopEndTimerLocked()
 	ec.mu.Unlock()
 	ec.closeGracefully(int(protocol.CloseNormal), "")
 }
@@ -452,6 +490,7 @@ func (ec *edgeConn) Reset(s *tunnel.Stream, code protocol.RstCode) {
 	ec.attach(s)
 	ec.mu.Lock()
 	ec.srcDone = true
+	ec.stopEndTimerLocked()
 	ec.mu.Unlock()
 	reason := "source_offline"
 	if code == protocol.RstRefused && s.Link() != "" {

@@ -166,6 +166,7 @@ type Tunnel struct {
 	state         State
 	replaced      bool
 	started       bool
+	writing       bool
 	closeReq      bool
 	closeCode     protocol.CloseCode
 	closeReason   string
@@ -730,11 +731,13 @@ func (t *Tunnel) flushPendingLocked(s *Stream) bool {
 		s.sendCredit -= n
 		t.sendCredit -= n
 		s.bytesOut += int64(n)
-		s.out = append(s.out, segment{buf: p.buf, off: p.off, n: n})
+		p.cb.retain()
+		s.out = append(s.out, segment{cb: p.cb, buf: p.buf, off: p.off, n: n})
 		s.outN += n
 		s.pendingBytes -= n
 		p.off += n
 		if p.off == len(p.buf) {
+			p.cb.release()
 			s.pending[0] = pendingChunk{}
 			s.pending = s.pending[1:]
 		}
@@ -842,12 +845,17 @@ func (t *Tunnel) untailLocked(s *Stream) bool {
 
 // ------------------------------------------------------------ 写协程与心跳
 
+type writeItem struct {
+	frame []byte
+	cb    *chunkBuf
+}
+
 // writer 把控制帧与各流的 DATA 按轮写给传输层：每轮先写全部控制帧，再让每个有数据的流各写一帧。
 func (t *Tunnel) writer() {
 	defer close(t.finished)
 	ticker := time.NewTicker(t.cfg.Heartbeat)
 	defer ticker.Stop()
-	var batch [][]byte
+	var batch []writeItem
 	for {
 		var closing, drained bool
 		var base uint64
@@ -856,8 +864,16 @@ func (t *Tunnel) writer() {
 		if !closing {
 			t.closeIfOverflow() // 持锁的调用方（WINDOW、RST）把队列顶爆了：这里兜底关
 		}
-		for i, frame := range batch {
-			if err := t.tr.Send(frame); err != nil {
+		wrote := len(batch) > 0
+		for i, item := range batch {
+			err := t.tr.Send(item.frame)
+			item.cb.release()
+			batch[i] = writeItem{}
+			if err != nil {
+				for j := i + 1; j < len(batch); j++ {
+					batch[j].cb.release()
+					batch[j] = writeItem{}
+				}
 				t.finish(protocol.CloseGoingAway, "write_failed", false)
 				t.tr.Terminate()
 				return
@@ -865,6 +881,12 @@ func (t *Tunnel) writer() {
 			if i >= ctlN {
 				t.sched.NoteSent(base + uint64(i-ctlN+1))
 			}
+		}
+		// 写完即清空切片元素，避免空闲隧道一直钉住帧缓冲。
+		clear(batch)
+		batch = batch[:0]
+		if !wrote && cap(batch) > 256 {
+			batch = nil
 		}
 		if drained {
 			// 排空中最后一条已摘表流的尾巴已经写出：现在才发关闭帧（#138）。
@@ -887,7 +909,7 @@ func (t *Tunnel) writer() {
 			}
 		default:
 		}
-		if len(batch) > 0 {
+		if wrote {
 			continue
 		}
 		select {
@@ -905,15 +927,18 @@ func (t *Tunnel) writer() {
 // 隧道已关闭时只交出剩下的控制帧。
 // 返回帧序号的基数与批头控制帧的个数，写端据此逐帧报告写出进度（Sched.NoteSent）；
 // drained 为真表示这一批写出了排空中最后一条已摘表流的尾巴，写完这批就该关隧道。
-func (t *Tunnel) collect(batch [][]byte) (out [][]byte, base uint64, ctlN int, closing, drained bool) {
+func (t *Tunnel) collect(batch []writeItem) (out []writeItem, base uint64, ctlN int, closing, drained bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	batch = append(batch, t.ctl...)
+	for _, f := range t.ctl {
+		batch = append(batch, writeItem{frame: f})
+	}
 	clear(t.ctl)
 	t.ctl = t.ctl[:0]
 	t.pongAt = -1
 	ctlN = len(batch)
 	if t.state == StateClosed {
+		t.writing = len(batch) > 0
 		return batch, 0, ctlN, true, false
 	}
 	base = t.sched.Drain(WriteBudget, func(s *Stream) (int, bool) {
@@ -921,8 +946,8 @@ func (t *Tunnel) collect(batch [][]byte) (out [][]byte, base uint64, ctlN int, c
 			drained = t.untailLocked(s) || drained
 			return -1, false
 		}
-		f := s.popLocked()
-		batch = append(batch, f)
+		f, cb := s.popLocked()
+		batch = append(batch, writeItem{frame: f, cb: cb})
 		more := len(s.out) > 0
 		if !more {
 			s.out = nil
@@ -930,6 +955,7 @@ func (t *Tunnel) collect(batch [][]byte) (out [][]byte, base uint64, ctlN int, c
 		}
 		return len(f) - headroom, more
 	})
+	t.writing = len(batch) > 0
 	return batch, base, ctlN, false, drained
 }
 

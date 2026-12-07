@@ -27,6 +27,7 @@ const Prefix = "ARMADRA_CLOUD_"
 // 缺省值。
 const (
 	DefaultListen               = "0.0.0.0:8100"
+	DefaultDBMaxConns           = 10
 	DefaultJobWorkers           = 2
 	DefaultTrafficRetentionDays = 400
 	DefaultSMTPPort             = 587
@@ -133,6 +134,7 @@ type Config struct {
 	Listen    string
 
 	DatabaseURL string
+	DBMaxConns  int
 	RedisURL    string
 	// MasterKey 是 32 字节主密钥。
 	MasterKey []byte
@@ -174,7 +176,7 @@ func (c Config) GoString() string { return c.String() }
 
 // known 是认识的变量名（不带前缀）。
 var known = map[string]bool{
-	"ISSUER": true, "APP_ORIGIN": true, "LISTEN": true, "DATABASE_URL": true, "DATABASE_URL_FILE": true, "REDIS_URL": true, "REDIS_URL_FILE": true,
+	"ISSUER": true, "APP_ORIGIN": true, "LISTEN": true, "DATABASE_URL": true, "DATABASE_URL_FILE": true, "DB_MAX_CONNS": true, "REDIS_URL": true, "REDIS_URL_FILE": true,
 	"MASTER_KEY": true, "MASTER_KEY_FILE": true, "RELAY_DOMAIN": true, "REQUIRE_EMAIL_VERIFIED": true,
 	"NAME": true, "WEB_ROOT": true,
 	"SMTP_HOST": true, "SMTP_PORT": true, "SMTP_USERNAME": true, "SMTP_PASSWORD_FILE": true, "SMTP_FROM": true, "SMTP_TLS": true,
@@ -277,6 +279,9 @@ func Load(env Env) (*Config, error) {
 		return nil, err
 	}
 	if c.DatabaseURL, err = databaseURLOf(r); err != nil {
+		return nil, err
+	}
+	if c.DBMaxConns, err = positive(r, "DB_MAX_CONNS", DefaultDBMaxConns); err != nil {
 		return nil, err
 	}
 	if c.RedisURL, err = redisURLOf(r); err != nil {

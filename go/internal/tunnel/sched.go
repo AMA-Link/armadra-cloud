@@ -66,6 +66,11 @@ func (q *Sched[T]) Add(v T, f *Flow, bytes int) {
 	q.old = append(q.old, entry[T]{v, f})
 }
 
+// Empty 答就绪队列是否为空（调用方持锁）。
+func (q *Sched[T]) Empty() bool {
+	return len(q.fresh) == 0 && len(q.old) == 0
+}
+
 // Reset 清空（连接关闭时）。
 func (q *Sched[T]) Reset() {
 	q.fresh, q.old, q.freshNext, q.oldNext, q.scratch = nil, nil, nil, nil, nil

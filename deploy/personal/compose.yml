@@ -49,6 +49,7 @@ services:
         "${RELAY_PORT:-443}",
       ]
     environment:
+      GOMEMLIMIT: "${GOMEMLIMIT:-400MiB}"
       RELAY_DATA_DIR: /data
       RELAY_LISTEN: 0.0.0.0:8443
       RELAY_PERSONAL_ACCOUNT: "${RELAY_ACCOUNT:-me}"
@@ -65,6 +66,18 @@ services:
       - "${RELAY_BIND:-0.0.0.0}:${RELAY_PORT:-443}:8443"
     volumes:
       - relay-data:/data
+    mem_limit: ${RELAY_MEM_LIMIT:-512m}
+    cpus: 2
+    pids_limit: 256
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    logging:
+      driver: json-file
+      options:
+        max-size: ${LOG_MAX_SIZE:-20m}
+        max-file: ${LOG_MAX_FILE:-5}
     restart: unless-stopped
 
 secrets:

@@ -41,7 +41,7 @@ func TestLoadDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Listen != "0.0.0.0:8100" || !c.RequireEmailVerified || c.JobWorkers != 2 || c.TrafficRetentionDays != 400 || c.LogLevel != "info" {
+	if c.Listen != "0.0.0.0:8100" || !c.RequireEmailVerified || c.DBMaxConns != 10 || c.JobWorkers != 2 || c.TrafficRetentionDays != 400 || c.LogLevel != "info" {
 		t.Fatalf("缺省值：%+v", c)
 	}
 	if c.SMTP != nil || c.Turnstile != nil || c.TrustedProxy != nil || len(c.MasterKey) != 32 || len(c.Warnings) != 0 {
@@ -75,6 +75,7 @@ func TestLoadRejects(t *testing.T) {
 		{"LISTEN 不合法", map[string]string{"LISTEN": "8100"}, "主机:端口"},
 		{"REQUIRE_EMAIL_VERIFIED 不合法", map[string]string{"REQUIRE_EMAIL_VERIFIED": "maybe"}, "1 或 0"},
 		{"JOB_WORKERS 不合法", map[string]string{"JOB_WORKERS": "0"}, "正整数"},
+		{"DB_MAX_CONNS 不合法", map[string]string{"DB_MAX_CONNS": "0"}, "正整数"},
 		{"LOG_LEVEL 不合法", map[string]string{"LOG_LEVEL": "trace"}, "LOG_LEVEL"},
 		{"只配了 Turnstile 站点钥", map[string]string{"TURNSTILE_SITE_KEY": "k"}, "两个都配"},
 		{"受信代理不合法", map[string]string{"TRUSTED_PROXY": "not-an-ip"}, "TRUSTED_PROXY 不合法"},

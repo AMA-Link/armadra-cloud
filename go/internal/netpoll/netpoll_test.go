@@ -366,3 +366,62 @@ func TestAdoptAfterClose(t *testing.T) {
 		t.Fatalf("关闭后的 Poller 不该再接管：%v", err)
 	}
 }
+
+func TestWriteParts(t *testing.T) {
+	forBoth(t, func(t *testing.T, wrap bool) {
+		h := newRecorder()
+		c, client, _ := pair(t, wrap, h)
+		hdr := make([]byte, 4)
+		payload := make([]byte, 8192)
+		var want bytes.Buffer
+		const rounds = 64
+		for i := 0; i < rounds; i++ {
+			hdr[0], hdr[1], hdr[2], hdr[3] = 0x82, 126, 0x20, byte(i)
+			for j := range payload {
+				payload[j] = byte(i ^ j)
+			}
+			want.Write(hdr)
+			want.Write(payload)
+			if !c.WriteParts(hdr, payload, len(payload)) {
+				t.Fatalf("第 %d 轮 WriteParts 被拒", i)
+			}
+			// 立即覆盖借用切片，验证排队或异步写协程都不会读到脏数据。
+			clear(hdr)
+			clear(payload)
+		}
+		got := make([]byte, want.Len())
+		_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if _, err := io.ReadFull(client, got); err != nil {
+			t.Fatalf("读回失败：%v", err)
+		}
+		if !bytes.Equal(got, want.Bytes()) {
+			t.Fatal("WriteParts 写出内容与预期不一致")
+		}
+		eventually(t, "WriteParts 全部 ack", func() bool { return h.acked() == rounds*len(payload) })
+	})
+}
+
+func TestWritePartsCloseRace(t *testing.T) {
+	forBoth(t, func(t *testing.T, wrap bool) {
+		for round := 0; round < 30; round++ {
+			h := newRecorder()
+			c, client, _ := pair(t, wrap, h)
+			go func() { _, _ = io.Copy(io.Discard, client) }()
+			hdr := []byte{0x82, 126, 0x10, 0x00}
+			payload := bytes.Repeat([]byte{0xab}, 4096)
+			total := 0
+			for i := 0; i < 40; i++ {
+				if c.WriteParts(hdr, payload, 1) {
+					total++
+				}
+			}
+			time.Sleep(time.Duration(round%3) * time.Millisecond)
+			c.Close()
+			<-h.closed
+			time.Sleep(10 * time.Millisecond)
+			if got := h.acked(); got != total {
+				t.Fatalf("第 %d 轮：写了 %d 帧，ack 合计 %d", round, total, got)
+			}
+		}
+	})
+}

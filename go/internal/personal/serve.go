@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/AMA-Link/armadra-cloud/go/internal/api"
@@ -720,11 +719,6 @@ func serving(ctx context.Context, o ServeOptions, deps ServeDeps, base serveBase
 
 // hostPort 是监听地址的写法：IPv6 带方括号。
 func hostPort(addr net.Addr) string { return addr.String() }
-
-// accessDir 数据目录可读可写（/ready 的探针）。
-func accessDir(dir string) error {
-	return syscall.Access(dir, 0x4|0x2)
-}
 
 // readTurnstileSecret 读 secret 文件（去首尾空白）；空文件当作没配。
 func readTurnstileSecret(file string) (string, error) {
