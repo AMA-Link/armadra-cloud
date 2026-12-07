@@ -358,21 +358,200 @@ func TestPipeUpstream(t *testing.T) {
 		}
 	})
 
-	t.Run("源回 END 或连接关闭时停掉 endTimer", func(t *testing.T) {
-		p := newPipe(t, nil)
-		p.read(clientFrameBytes(opClose, true, closePayload(1000, "")))
-		p.ec.mu.Lock()
-		armed := p.ec.endTimer != nil
-		p.ec.mu.Unlock()
-		if !armed {
-			t.Fatal("客户端关闭后应挂上 endTimer")
+	t.Run("超大帧与多片分片按 1-137 字节微小 TCP 块到达：零损坏且收齐释放 partial", func(t *testing.T) {
+		steps := []int{1, 2, 3, 5, 11, 29, 53, 89, 137}
+		makePattern := func(n int, salt byte) []byte {
+			out := make([]byte, n)
+			for i := range out {
+				out[i] = byte((i*37 + i>>8) ^ int(salt))
+			}
+			return out
 		}
-		p.tun.Receive(mustEnc(protocol.Frame{Type: protocol.FrameEnd, StreamID: p.s.ID()}))
-		p.ec.mu.Lock()
-		cleared := p.ec.endTimer == nil
-		p.ec.mu.Unlock()
-		if !cleared {
-			t.Fatal("源回 END 后应停掉并清掉 endTimer")
+		feedTiny := func(p *pipeRig, raw []byte) {
+			var scratch [137]byte
+			idx := 0
+			for off := 0; off < len(raw); {
+				step := steps[idx%len(steps)]
+				idx++
+				end := min(off+step, len(raw))
+				chunk := scratch[:end-off]
+				copy(chunk, raw[off:end])
+				p.read(chunk)
+				// 立即破坏输入切片，模拟 netpoll 共用读暂存区被下一次读覆盖。
+				clear(chunk)
+				off = end
+			}
+		}
+
+		// 1) 单帧 >128 KiB 按 1-137B 微小块到达。
+		p1 := newPipe(t, nil)
+		big := makePattern(140<<10+19, 0xa5)
+		feedTiny(p1, clientFrameBytes(opBinary, true, big))
+		p1.cap.wait(t, func(fs []protocol.Frame) bool { return len(dataBytes(fs)) == len(big) })
+		if got := dataBytes(p1.cap.snapshot()); !bytes.Equal(got, big) {
+			t.Fatal("单帧 >128 KiB 微小分块重组数据损坏")
+		}
+		if p1.ec.partial != nil {
+			t.Fatalf("单帧收齐后 partial 应为 nil：len=%d cap=%d", len(p1.ec.partial), cap(p1.ec.partial))
+		}
+
+		// 2) RFC 6455 多片分片消息（总长 >128 KiB，中间穿插控制帧 PING）按 1-137B 微小块到达。
+		p2 := newPipe(t, nil)
+		seg1 := makePattern(48<<10+7, 0x11)
+		seg2 := makePattern(48<<10+13, 0x22)
+		seg3 := makePattern(40<<10+23, 0x33)
+		var wire []byte
+		wire = append(wire, clientFrameBytes(opBinary, false, seg1)...)
+		wire = append(wire, clientFrameBytes(opPing, true, []byte("hb"))...)
+		wire = append(wire, clientFrameBytes(opContinuation, false, seg2)...)
+		wire = append(wire, clientFrameBytes(opContinuation, true, seg3)...)
+		want := append(append(bytes.Clone(seg1), seg2...), seg3...)
+		feedTiny(p2, wire)
+		p2.cap.wait(t, func(fs []protocol.Frame) bool { return len(dataBytes(fs)) == len(want) })
+		if got := dataBytes(p2.cap.snapshot()); !bytes.Equal(got, want) {
+			t.Fatal("多片分片 >128 KiB 微小分块重组数据损坏")
+		}
+		if p2.ec.partial != nil {
+			t.Fatalf("多片分片收齐后 partial 应为 nil：len=%d cap=%d", len(p2.ec.partial), cap(p2.ec.partial))
+		}
+		if w := p2.conn.sent(); len(w) != 1 || w[0][0] != 0x80|opPong || string(w[0][2:]) != "hb" {
+			t.Fatalf("穿插 PING 应正常答 PONG：%x", w)
+		}
+	})
+
+	t.Run("partial 偏移压缩：cap > 64 KiB 且余量远小于容量时缩容；余量较大时原地压缩", func(t *testing.T) {
+		p := newPipe(t, func(c *tunnel.Config) { c.StreamWindow = 1 << 20; c.TunnelWindow = 1 << 21 })
+		payload1 := make([]byte, 160<<10)
+		for i := range payload1 {
+			payload1[i] = byte(i*17 + 3)
+		}
+		payload2 := make([]byte, 2048)
+		for i := range payload2 {
+			payload2[i] = byte(i*29 + 7)
+		}
+		frame1 := clientFrameBytes(opBinary, true, payload1)
+		frame2 := clientFrameBytes(opBinary, true, payload2)
+
+		// 先把 frame1 拆成多段喂入，让 ec.partial 扩容超过 maxPartialRetain (64 KiB)。
+		cut := len(frame1) - 100
+		for off := 0; off < cut; off += 137 {
+			end := min(off+137, cut)
+			chunk := bytes.Clone(frame1[off:end])
+			p.read(chunk)
+			clear(chunk)
+		}
+		if cap(p.ec.partial) <= maxPartialRetain {
+			t.Fatalf("预期 partial 容量超过 64 KiB，实际 %d", cap(p.ec.partial))
+		}
+
+		// 最后一段带 frame1 尾巴 + frame2 前 7 字节：触发 off > 0 且 len(rest) <= cap/4 的缩容分支。
+		tailPlusNext := append(bytes.Clone(frame1[cut:]), frame2[:7]...)
+		p.read(tailPlusNext)
+		clear(tailPlusNext)
+		if len(p.ec.partial) != 7 {
+			t.Fatalf("压缩后应剩 7 字节半帧，实际 %d", len(p.ec.partial))
+		}
+		if cap(p.ec.partial) > maxPartialRetain {
+			t.Fatalf("cap > 64 KiB 且余量小时应缩容，实际 cap=%d", cap(p.ec.partial))
+		}
+
+		// 补齐 frame2 后 partial 彻底归 nil，两帧数据完整无损。
+		rest2 := bytes.Clone(frame2[7:])
+		p.read(rest2)
+		clear(rest2)
+		want := append(bytes.Clone(payload1), payload2...)
+		p.cap.wait(t, func(fs []protocol.Frame) bool { return len(dataBytes(fs)) == len(want) })
+		if got := dataBytes(p.cap.snapshot()); !bytes.Equal(got, want) {
+			t.Fatal("缩容压缩后重组数据损坏")
+		}
+		if p.ec.partial != nil {
+			t.Fatalf("frame2 收齐后 partial 应为 nil：cap=%d", cap(p.ec.partial))
+		}
+
+		// 再测原地压缩分支：cap > maxPartialRetain 且 len(rest) > cap/4 时不缩容、原地搬移且数据无损。
+		payload3 := make([]byte, 80<<10)
+		payload4 := make([]byte, 80<<10)
+		for i := range payload3 {
+			payload3[i] = byte(i*13 + 5)
+			payload4[i] = byte(i*19 + 11)
+		}
+		frame3 := clientFrameBytes(opBinary, true, payload3)
+		frame4 := clientFrameBytes(opBinary, true, payload4)
+		p.read(frame3[:len(frame3)-10])
+		combined := append(bytes.Clone(frame3[len(frame3)-10:]), frame4[:len(frame4)-10]...)
+		p.read(combined)
+		clear(combined)
+		if len(p.ec.partial) != len(frame4)-10 {
+			t.Fatalf("原地压缩后余量不对：got=%d want=%d", len(p.ec.partial), len(frame4)-10)
+		}
+		p.read(frame4[len(frame4)-10:])
+		wantAll := append(append(want, payload3...), payload4...)
+		p.cap.wait(t, func(fs []protocol.Frame) bool { return len(dataBytes(fs)) == len(wantAll) })
+		if got := dataBytes(p.cap.snapshot()); !bytes.Equal(got, wantAll) {
+			t.Fatal("原地压缩后重组数据损坏")
+		}
+		if p.ec.partial != nil {
+			t.Fatalf("frame4 收齐后 partial 应为 nil：cap=%d", cap(p.ec.partial))
+		}
+	})
+
+	t.Run("endTimer 在 End / Reset / OnClose 三条路径都会停止并清空", func(t *testing.T) {
+		old := endGrace
+		endGrace = 40 * time.Millisecond
+		defer func() { endGrace = old }()
+
+		assertArmed := func(t *testing.T, p *pipeRig) {
+			t.Helper()
+			p.ec.mu.Lock()
+			armed := p.ec.endTimer != nil
+			p.ec.mu.Unlock()
+			if !armed {
+				t.Fatal("客户端关闭后应挂上 endTimer")
+			}
+		}
+		assertCleared := func(t *testing.T, p *pipeRig, what string) {
+			t.Helper()
+			p.ec.mu.Lock()
+			cleared := p.ec.endTimer == nil
+			p.ec.mu.Unlock()
+			if !cleared {
+				t.Fatalf("%s 后应停掉并清掉 endTimer", what)
+			}
+		}
+
+		// 1) End() 停掉 endTimer 且宽限过后不发 RST。
+		pEnd := newPipe(t, nil)
+		pEnd.read(clientFrameBytes(opClose, true, closePayload(1000, "")))
+		assertArmed(t, pEnd)
+		pEnd.tun.Receive(mustEnc(protocol.Frame{Type: protocol.FrameEnd, StreamID: pEnd.s.ID()}))
+		assertCleared(t, pEnd, "End()")
+		time.Sleep(80 * time.Millisecond)
+		if pEnd.cap.has(protocol.FrameRst, protocol.RstClientGone)(pEnd.cap.snapshot()) {
+			t.Fatal("End() 停掉 endTimer 后不应再触发 RST")
+		}
+
+		// 2) Reset() 停掉 endTimer 且宽限过后不发 RST。
+		pRst := newPipe(t, nil)
+		pRst.read(clientFrameBytes(opClose, true, closePayload(1000, "")))
+		assertArmed(t, pRst)
+		pRst.tun.Receive(mustEnc(protocol.Frame{Type: protocol.FrameRst, StreamID: pRst.s.ID(), Code: protocol.RstRefused}))
+		assertCleared(t, pRst, "Reset()")
+		time.Sleep(80 * time.Millisecond)
+		if pRst.cap.has(protocol.FrameRst, protocol.RstClientGone)(pRst.cap.snapshot()) {
+			t.Fatal("Reset() 停掉 endTimer 后不应再触发本地 RST")
+		}
+
+		// 3) OnClose() 停掉 endTimer（与 closeTimer），宽限过后不发 RST，且已 finished 时不再挂起。
+		pClose := newPipe(t, nil)
+		pClose.read(clientFrameBytes(opClose, true, closePayload(1000, "")))
+		assertArmed(t, pClose)
+		pClose.conn.Close()
+		assertCleared(t, pClose, "OnClose()")
+		pClose.ec.armEndGrace(pClose.s)
+		assertCleared(t, pClose, "finished 后 armEndGrace")
+		time.Sleep(80 * time.Millisecond)
+		if pClose.cap.has(protocol.FrameRst, protocol.RstClientGone)(pClose.cap.snapshot()) {
+			t.Fatal("OnClose() 停掉 endTimer 后不应再触发 RST")
 		}
 	})
 }
